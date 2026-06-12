@@ -131,7 +131,7 @@ class SunShadow():
 		rimCoords = coords[rimIds]
 		rimdirs = compute_directions(rimCoords)
 		rim_origins = np.zeros_like(rimdirs)
-		_, index_rim, _, _, _, _ = utils_rt.RTXkernel(shape, rim_origins, rimdirs, kernel = 'Embree3', bounces = 1, errorMsg = False)
+		_, index_rim, _, _, _, _ = utils_rt.RTXkernel(shape, rim_origins, rimdirs, kernel = 'Embree4', bounces = 1, errorMsg = False)
 
 	
 		if index_rim == [] or len(index_rim[0]) == 0 : return 1.0
@@ -147,7 +147,7 @@ class SunShadow():
 		dirs = compute_directions(newCoord)
 		ray_origins = np.zeros_like(dirs)
 
-		_, index_ray, _, _, _, _ = utils_rt.RTXkernel(shape, ray_origins, dirs, kernel = 'Embree3', bounces = 1, errorMsg = False)
+		_, index_ray, _, _, _, _ = utils_rt.RTXkernel(shape, ray_origins, dirs, kernel = 'Embree4', bounces = 1, errorMsg = False)
 
 		if np.shape(index_ray)[0] == 1:
 			index_ray = index_ray[0]
@@ -242,6 +242,74 @@ class SolarPressure():
 		if self.baseflux is None and (not isinstance(self.scMass, (float,int)) or int(self.scMass) != 1):
 			print('\n *** WARNING: For LUT computation SC mass should be set to 1.0!')
 
+	def _resolve_part_ranges(self, part_names):
+		"""
+		Map part names to face-index ranges in the concatenated mesh.
+		"""
+
+		if part_names is None:
+			return None
+
+		materials = self.spacecraft.materials()
+		available_parts = list(materials['props'].keys())
+		part_ranges = {
+			name: tuple(materials['idxs'][idx])
+			for idx, name in enumerate(available_parts)
+		}
+
+		missing = [name for name in part_names if name not in part_ranges]
+		if missing:
+			raise ValueError(f"Unknown spacecraft part(s): {missing}")
+
+		return [part_ranges[name] for name in part_names]
+
+	def _filter_part_hits(self, indexes_tri, indexes_ray, part_ranges):
+		"""
+		Restrict hit arrays to the provided spacecraft parts.
+		"""
+
+		if part_ranges is None or len(indexes_tri) == 0:
+			return indexes_tri, indexes_ray
+
+		mask = np.zeros(len(indexes_tri), dtype = bool)
+		for start, end in part_ranges:
+			mask |= (indexes_tri >= start) & (indexes_tri <= end)
+
+		return indexes_tri[mask], indexes_ray[mask]
+
+	def _trace_epoch_context(self, epoch):
+		"""
+		Run the ray trace once and collect all data needed for SRP accumulation.
+		"""
+
+		self.rayTracer.trace(epoch)
+
+		context = {
+			'mesh': self.spacecraft.dump(epoch),
+			'index_tri': self.rayTracer.index_tri_container,
+			'index_ray': self.rayTracer.index_ray_container,
+			'location': self.rayTracer.locations_container,
+			'ray_origins': self.rayTracer.ray_origins_container,
+			'ray_directions': self.rayTracer.ray_directions_container,
+			'diffusion_pack': self.rayTracer.diffusion_pack,
+			'norm_factor': self.rayTracer.norm_factor,
+			'diffusion': self.rayTracer.diffusion,
+			'num_diffuse': self.rayTracer.num_diffuse,
+			'material_dict': self.spacecraft.materials(),
+		}
+
+		if self.baseflux is None:
+			flux = 1.0
+		else:
+			flux = self.get_flux(epoch)
+		if self.shadowObj is not None:
+			shadow = self.shadow_ratios[self._epochs_idxs[epoch]]
+			flux = flux * shadow
+
+		context['flux'] = flux
+		context['mass'] = self.scMass(epoch) if not isinstance(self.scMass, (float,int)) else self.scMass
+		return context
+
 
 	def _store_precomputations(self):
 		"""
@@ -278,36 +346,24 @@ class SolarPressure():
 		    The 3D solar pressure acceleration vector.
 		"""
   
-		# Launch rayTracer
-		self.rayTracer.trace(epoch)
+		context = self._trace_epoch_context(epoch)
+		f_srp = np.array(self.get_force(
+			context['flux'],
+			context['mesh'],
+			context['index_tri'],
+			context['index_ray'],
+			context['location'],
+			context['ray_origins'],
+			context['ray_directions'],
+			context['norm_factor'],
+			grouped = self.grouped,
+			materials = context['material_dict'],
+			diffusion = context['diffusion'],
+			num_diffuse = context['num_diffuse'],
+			diffusion_pack = context['diffusion_pack'],
+		))
 
-		# Retrieve RTX properties
-		mesh = self.spacecraft.dump(epoch)
-		index_tri = self.rayTracer.index_tri_container
-		index_ray = self.rayTracer.index_ray_container
-		location = self.rayTracer.locations_container
-		ray_origins = self.rayTracer.ray_origins_container
-		ray_directions = self.rayTracer.ray_directions_container
-		diffusion_pack = self.rayTracer.diffusion_pack
-		norm_factor = self.rayTracer.norm_factor
-		diffusion = self.rayTracer.diffusion
-		num_diffuse = self.rayTracer.num_diffuse
-		material_dict = self.spacecraft.materials()	
-
-		# Get the flux
-		if self.baseflux is None:
-			flux = 1.0
-		else:
-			flux = self.get_flux(epoch)
-		if self.shadowObj is not None:
-			shadow = self.shadow_ratios[self._epochs_idxs[epoch]]
-			flux = flux*shadow
-		
-		# Compute solar pressure accel
-		mass = self.scMass(epoch) if not isinstance(self.scMass, (float,int)) else self.scMass
-		f_srp = np.array(self.get_force(flux, mesh, index_tri, index_ray, location, ray_origins, ray_directions, norm_factor, grouped = self.grouped, materials = material_dict, diffusion = diffusion, num_diffuse = num_diffuse, diffusion_pack = diffusion_pack))
-
-		return f_srp / mass
+		return f_srp / context['mass']
   
   
 	def compute(self, epochs, n_cores = None):
@@ -336,6 +392,84 @@ class SolarPressure():
 			self._epochs_idxs  = {epoch: idx for idx, epoch in enumerate(epochs)}
 
 		return np.array(self.run(epochs, n_cores = n_cores))
+
+	@parallel
+	def run_part_contributions(self, part_ranges, epoch):
+		"""
+		Compute per-part SRP accelerations for a single epoch from one trace pass.
+		"""
+
+		context = self._trace_epoch_context(epoch)
+		contributions = {}
+
+		for part_name, ranges in part_ranges.items():
+			force = np.array(self.get_force(
+				context['flux'],
+				context['mesh'],
+				context['index_tri'],
+				context['index_ray'],
+				context['location'],
+				context['ray_origins'],
+				context['ray_directions'],
+				context['norm_factor'],
+				grouped = self.grouped,
+				materials = context['material_dict'],
+				diffusion = context['diffusion'],
+				num_diffuse = context['num_diffuse'],
+				diffusion_pack = context['diffusion_pack'],
+				part_ranges = ranges,
+			))
+			contributions[part_name] = force / context['mass']
+
+		return contributions
+
+	def compute_part_contributions(self, epochs, parts = None, n_cores = None):
+		"""
+		Compute separate SRP acceleration time series for the requested parts.
+
+		Parameters
+		----------
+		epochs : list or array
+		    A list or array of SPICE ephemeris times.
+		parts : list of str, optional
+		    The spacecraft parts to evaluate. If omitted, all parts in the
+		    spacecraft model are returned separately.
+		n_cores : int, optional
+		    The number of CPU cores to use for parallel computation across epochs.
+
+		Returns
+		-------
+		dict
+		    A dictionary mapping each part name to an array of shape (N, 3)
+		    containing the SRP acceleration at each epoch.
+		"""
+
+		if isinstance(epochs, float):
+			epochs = [epochs]
+
+		self._store_precomputations()
+
+		if self.shadowObj is not None:
+			self.shadow_ratios = self.shadowObj.compute(epochs, n_cores = n_cores)
+			self._epochs_idxs  = {epoch: idx for idx, epoch in enumerate(epochs)}
+
+		part_names = list(self.spacecraft.spacecraft_model.keys()) if parts is None else list(parts)
+		part_ranges = {
+			part_name: self._resolve_part_ranges([part_name])
+			for part_name in part_names
+		}
+
+		results = self.run_part_contributions(part_ranges, epochs, n_cores = n_cores)
+		contributions = {
+			part_name: np.zeros((len(epochs), 3))
+			for part_name in part_names
+		}
+
+		for epoch_idx, result in enumerate(results):
+			for part_name in part_names:
+				contributions[part_name][epoch_idx, :] = result[part_name]
+
+		return contributions
 
 
 	def lookupCompute(self, epochs):
@@ -411,7 +545,7 @@ class SolarPressure():
 
 
 	def get_force(self, flux, mesh_obj, index_tri, index_ray, location, ray_origins, ray_directions, pixel_spacing, materials = 'None', grouped = True,
-		diffusion = False, num_diffuse = None, diffusion_pack = None): 
+		diffusion = False, num_diffuse = None, diffusion_pack = None, part_ranges = None): 
 		"""
 		Compute the total SRP force from ray-tracing results.
 
@@ -476,6 +610,7 @@ class SolarPressure():
 
 			idx_tri = np.asarray(index_tri[i])
 			idx_ray = np.asarray(index_ray[i])
+			idx_tri, idx_ray = self._filter_part_hits(idx_tri, idx_ray, part_ranges = part_ranges)
 			S = np.asarray(ray_directions[i])
 
 			if i == 1 and diffusion:

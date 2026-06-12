@@ -11,19 +11,19 @@ import pickle as pkl
 from numba import jit
 import multiprocessing as mproc
 from pyRTX.defaults import dFloat, dInt
-from pyRTX import EMBREE_AVAILABLE
+from pyRTX import EMBREE3_AVAILABLE, EMBREE4_AVAILABLE
 
-if EMBREE_AVAILABLE:
+if EMBREE3_AVAILABLE:
     import embree
-    
-else:
-    # Provide fallback or informative error
+
+if EMBREE4_AVAILABLE:
+    from pyRTX.core.embree4 import Embree4Scene
+
+if not EMBREE3_AVAILABLE and not EMBREE4_AVAILABLE:
     raise ImportError(
-            "Embree is not available. This feature requires Embree.\n"
-            "Please install it by running: python install_deps.py\n"
-            "On Linux, the environment should be configured automatically.\n"
-            "On other platforms, you may need to manually source embree-vars.sh"
-        )
+        "No Embree backend is available. pyRTX requires either Embree3 Python bindings "
+        "or the optional pyRTX Embree4 extension."
+    )
 
 try:
         from aabb import AABB
@@ -61,9 +61,9 @@ def _hash_mesh(mesh_obj):
     m.update(F.tobytes())
     return m.hexdigest()
 
-def get_cached_embree_scene(mesh_obj):
+def get_cached_embree_scene(mesh_obj, kernel="Embree4"):
     """
-    Return a cached EmbreeTrimeshShapeModel for this mesh, creating if needed.
+    Return a cached Embree scene for this mesh/backend, creating if needed.
 
     Parameters
     ----------
@@ -72,16 +72,21 @@ def get_cached_embree_scene(mesh_obj):
 
     Returns
     -------
-    EmbreeTrimeshShapeModel
+    object
         The cached or newly created Embree shape model.
     """
     mesh_hash = _hash_mesh(mesh_obj)
+    cache_key = (kernel, mesh_hash)
     with _EMBREE_CACHE_LOCK:
-        if mesh_hash not in _EMBREE_CACHE:
-            
-            _EMBREE_CACHE[mesh_hash] = Embree3_init_geometry(mesh_obj)
-          
-        return _EMBREE_CACHE[mesh_hash]
+        if cache_key not in _EMBREE_CACHE:
+            if kernel == "Embree4":
+                _EMBREE_CACHE[cache_key] = Embree4_init_geometry(mesh_obj)
+            elif kernel == "Embree3":
+                _EMBREE_CACHE[cache_key] = Embree3_init_geometry(mesh_obj)
+            else:
+                raise ValueError(f"Unsupported cached Embree kernel: {kernel}")
+
+        return _EMBREE_CACHE[cache_key]
 
 ####
 
@@ -676,6 +681,28 @@ def Embree3_dump_solution(rayhit, V, F):
     else:
         return -1, -1, -1, -1
 
+
+def Embree4_init_geometry(mesh_obj):
+    """
+    Initialize mesh geometry for the Embree 4 ray tracing kernel.
+
+    Parameters
+    ----------
+    mesh_obj : trimesh.Trimesh
+        Input mesh object.
+
+    Returns
+    -------
+    Embree4TrimeshShapeModel
+        The Embree4 shape model.
+    """
+    V = np.asarray(mesh_obj.vertices, dtype=np.float64)
+    F = np.asarray(mesh_obj.faces, dtype=np.uint32)
+
+    N, A = get_surface_normals_and_face_areas(V, F.astype(np.int64))
+
+    return Embree4TrimeshShapeModel(V, F, N=N, A=A)
+
 # Define utils specific to CGAL implementation
 # (from python-flux)
 
@@ -1030,9 +1057,26 @@ class EmbreeTrimeshShapeModel(TrimeshShapeModel):
         raise RuntimeError('intersect1 no implemented for EmbreeTrimeshShapeModel')
 
 
+class Embree4TrimeshShapeModel(TrimeshShapeModel):
+    """A triangle mesh shape model that uses the Embree4 extension backend."""
+
+    def _make_scene(self):
+        self.scene = Embree4Scene(self.V, self.F)
+
+    def _intersect1(self, x, d):
+        raise RuntimeError('intersect1 no implemented for Embree4TrimeshShapeModel')
+
+    def _intersect1_2d(self, X, D):
+        return self.scene.intersect1_2d(X, D)
+
+    def _intersect1_2d_with_coords(self, X, D):
+        return self.scene.intersect1_2d_with_coords(X, D)
+
+
 trimesh_shape_models = [
     CgalTrimeshShapeModel,
-    EmbreeTrimeshShapeModel
+    EmbreeTrimeshShapeModel,
+    Embree4TrimeshShapeModel,
 ]
 
 
@@ -1229,8 +1273,8 @@ def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3'
         Direction vectors of rays.
     bounces : int, default=1
         Number of reflection bounces to simulate.
-    kernel : str, default='Embree3'
-        Ray tracing backend to use ('Embree3', 'CGAL', or 'Native').
+    kernel : str, default='Embree4'
+        Ray tracing backend to use ('Embree4', 'Embree3', 'CGAL', or 'Native').
     diffusion : bool, default=False
         If True, compute diffuse reflections.
     num_diffuse : int, optional
@@ -1316,11 +1360,75 @@ def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3'
                     # Set back to false the diffusion computation control flag
                     diffusion_control = False
 
+    elif kernel in ['Embree4', 'Embree']:
+
+        if not EMBREE4_AVAILABLE:
+            raise ImportError("Embree4 kernel requested but pyRTX._embree4_backend is not available")
+
+        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree4')
+
+        for i in range(bounces):
+            ray_origins_container.append(ray_origins)
+
+            if i == 1 and diffusion:
+                ray_origins_diffusion = np.repeat(ray_origins, num_diffuse, axis=0)
+                ray_directions_diffusion = diffuse_directions
+
+                index_tri_diffusion, location_diffusion = shape_model.intersect1_2d_with_coords(
+                    ray_origins_diffusion, ray_directions_diffusion
+                )
+                index_ray_diffusion = np.arange(len(ray_origins_diffusion))
+                valid_diffusion = index_tri_diffusion > -1
+
+                index_ray_diffusion = index_ray_diffusion[valid_diffusion]
+                location_diffusion = location_diffusion[valid_diffusion]
+                index_tri_diffusion = index_tri_diffusion[valid_diffusion]
+
+                diffusion_pack = [
+                    index_tri_diffusion,
+                    index_ray_diffusion,
+                    ray_directions_diffusion[valid_diffusion],
+                    location_diffusion,
+                ]
+
+            index_tri, location = shape_model.intersect1_2d_with_coords(ray_origins, ray_directions)
+
+            index_ray = np.arange(len(ray_origins))
+            valid_hits = index_tri > -1
+            n_hits = int(np.count_nonzero(valid_hits))
+
+            index_ray = index_ray[valid_hits]
+            location = location[valid_hits]
+            index_tri = index_tri[valid_hits]
+
+            if n_hits == 0:
+                if errorMsg:
+                    print('No intersections found for bounce {}. Results provided up to bounce {}'.format(i + 1, i))
+                break
+            else:
+                locations_container.append(location)
+                index_tri_container.append(index_tri)
+                index_ray_container.append(index_ray)
+                ray_directions_container.append(ray_directions)
+
+                if i != bounces - 1:
+                    if diffusion and i == 0:
+                        diffusion_control = True
+
+                    ray_origins, ray_directions, diffuse_directions = compute_secondary_bounce(
+                        location, index_tri, mesh_obj, ray_directions, index_ray,
+                        diffusion=diffusion_control, num_diffuse=num_diffuse)
+
+                    diffusion_control = False
+
     elif kernel == 'Embree3':
+
+        if not EMBREE3_AVAILABLE:
+            raise ImportError("Embree3 kernel requested but Python Embree3 bindings are not available")
 
         # Initialize the geometry
         # shape_model = Embree3_init_geometry(mesh_obj) # NOTE changed for performance optimization
-        shape_model = get_cached_embree_scene(mesh_obj)
+        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree3')
         
         context = embree.IntersectContext()
 
