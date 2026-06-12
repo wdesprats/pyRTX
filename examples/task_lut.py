@@ -5,6 +5,7 @@
 ### --------------------------------------------------------------------------- ###
 
 import sys, logging
+from pathlib import Path
 
 import spiceypy as sp
 import pickle as pkl
@@ -15,10 +16,12 @@ import numpy as np
 
 ID = int(sys.argv[1])
 METAKR = (sys.argv[2])
+IN_DIR = Path(sys.argv[3]).resolve()
+OUT_DIR = Path(sys.argv[4]).resolve()
 
-with open('inputs/inputs.pkl', 'rb') as f: INPUTS = pkl.load(f)
-with open('inputs/attrs.pkl', 'rb') as f: attrs = pkl.load(f)
-with open('inputs/srp.pkl', 'rb') as f: srp = pkl.load(f)
+with (IN_DIR / 'inputs.pkl').open('rb') as f: INPUTS = pkl.load(f)
+with (IN_DIR / 'attrs.pkl').open('rb') as f: attrs = pkl.load(f)
+with (IN_DIR / 'srp.pkl').open('rb') as f: srp = pkl.load(f)
 
 # Get attributes
 ref_epoch     =  attrs['ref_epoch']
@@ -101,7 +104,7 @@ for n, tup in enumerate(zip(IDX,SEQ)):
 	OUTPUT[n] = value
 
 # Save output
-np.save(f'outputs/output{ID}.npy', OUTPUT)
+np.save(OUT_DIR / f'output{ID}.npy', OUTPUT)
 
 log.disabled = False
 

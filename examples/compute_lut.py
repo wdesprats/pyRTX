@@ -85,6 +85,8 @@ METAKR = '../example_data/LRO/metakernel_lro.tm'  # metakernel
 type = 'accel'	                                  # method: 'accel' or 'cross-section'
 
 lutfile = 'luts/lro_accel_lut.nc'	    		  # output file
+in_dir = 'inputs/'						  		  # directory for intermediate files
+out_dir = 'outputs/'							  # directory for intermediate files
 
 ### --------------------------------------------------------------------------- ###
 ### LUT LIMITS
@@ -197,14 +199,14 @@ srp = SolarPressure( lro, rtx, baseflux = None, )
 tic = timeit.default_timer()
 
 # Refresh inputs and output directiories
-if not os.path.exists('inputs'): os.system('mkdir inputs/')
-if not os.path.exists('outputs'): os.system('mkdir outputs/')
+if not os.path.exists(in_dir): os.system(f'mkdir {in_dir}')
+if not os.path.exists(out_dir): os.system(f'mkdir {out_dir}')
 if not os.path.exists('luts'): os.system('mkdir luts/')
-os.system('rm inputs/*')
-os.system('rm outputs/*')
+os.system(f'rm {in_dir}*')
+os.system(f'rm {out_dir}*')
 
 # Save srp object
-with open('inputs/srp.pkl', 'wb') as f: pkl.dump(srp, f)
+with open(f'{in_dir}srp.pkl', 'wb') as f: pkl.dump(srp, f)
 
 # Deactivate trimesh logging
 log = logging.getLogger('trimesh')
@@ -243,7 +245,7 @@ attrs = {
 	}
 
 # Save attributes dictionary
-with open('inputs/attrs.pkl', 'wb') as f: pkl.dump(attrs, f)
+with open(f'{in_dir}attrs.pkl', 'wb') as f: pkl.dump(attrs, f)
 
 # Compute shape for xarray
 shape = tuple([len(r) for r in axes] + [3])
@@ -268,7 +270,7 @@ IDX    = [IDX[i:j] for (i,j) in zip(steps[:-1],steps[1:])]
 INPUTS = [(I,S) for I,S in zip(IDX,SEQ)]
 
 # Save inputs file
-with open('inputs/inputs.pkl', 'wb') as f: pkl.dump(INPUTS, f)
+with open(f'{in_dir}inputs.pkl', 'wb') as f: pkl.dump(INPUTS, f)
 
 ### -------------------------------------------------- ###
 ### Multiprocessing target function
@@ -301,7 +303,7 @@ for ID in range(len(INPUTS)):
 
 # Fill LUT values
 for ID in range(len(INPUTS)):
-    result = np.load(f'outputs/output{ID}.npy')
+    result = np.load(f'{out_dir}output{ID}.npy')
     for i, idxs in enumerate(INPUTS[ID][0]):
         data[tuple(idxs)] = result[i]
 
