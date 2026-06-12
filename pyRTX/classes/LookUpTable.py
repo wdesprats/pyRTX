@@ -60,10 +60,47 @@ class LookUpTable():
 		self._dims          = self._data.look_up_table.dims
 		self._axes          = [self._data.coords[key].data for key in list(self._dims[:-1])]
 		self._type          = self._data.type
+		self.sp_data        = None
   
 		# Close
 		LUT.close()
-  
+
+	def _format_query_diagnostics(self, query):
+		"""
+		Builds a detailed diagnostic message for a failed LUT query.
+		"""
+
+		debug_rows = []
+		failed_dim = None
+
+		for idx, (dim, axis, value) in enumerate(zip(self.dims, self.axes, query)):
+			axis = np.asarray(axis)
+			lower = float(axis[0])
+			upper = float(axis[-1])
+			in_bounds = lower - 1e-12 <= value <= upper + 1e-12
+
+			debug_rows.append(
+				f"{idx}:{dim} value={value:.12f} range=[{lower:.12f}, {upper:.12f}] "
+				f"size={axis.size} in_bounds={in_bounds}"
+			)
+
+			if not in_bounds and failed_dim is None:
+				failed_dim = (
+					f"Dimension index: {idx}\n"
+					f"Dimension name: {dim}\n"
+					f"Query value: {value:.12f} rad\n"
+					f"Axis range: [{lower:.12f}, {upper:.12f}] rad\n"
+					f"Axis size: {axis.size}\n"
+				)
+
+		message = "LookUpTable query is out of bounds."
+		if failed_dim is not None:
+			message += "\n" + failed_dim
+		else:
+			message += "\nThe interpolation failed, but no individual dimension was detected out of bounds."
+
+		return message + "\nFull query diagnostics:\n  " + "\n  ".join(debug_rows)
+
 
 	@property
 	def moving_frames(self):
@@ -212,7 +249,7 @@ class LookUpTable():
             The interpolated value from the lookup table.
 		"""
   
-		ra = ra * np.pi / 180.; 
+		ra = ra * np.pi / 180.
 		dec = dec * np.pi / 180.
 
 		query = []
@@ -229,9 +266,13 @@ class LookUpTable():
 			query += [eul_angles[self._eul_idxs[ax]] for ax in self.eul_set if f'{frame}{ax}' in self.dims]
   
 		query += [ra, dec]
-  
-		query  = tuple(query)
-	
-		output = np.squeeze(interpolate.interpn(self.axes, self.data, query, method = 'linear'))
+		query = tuple(query)
+
+		try:
+			output = np.squeeze(interpolate.interpn(self.axes, self.data, query, method='linear'))
+		except ValueError as err:
+			if 'out of bounds' not in str(err):
+				raise
+			raise ValueError(self._format_query_diagnostics(query)) from err
 
 		return output
