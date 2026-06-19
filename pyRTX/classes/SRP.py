@@ -33,7 +33,7 @@ class SunShadow():
 	accounting for solar limb darkening effects to provide a precise solar flux ratio.
 	"""
 
-	def __init__(self, spacecraft = None, body = None, bodyRadius = None, numrays = 100, sunRadius = 600e3, bodyShape = None, bodyFrame = None, limbDarkening = 'Standard', precomputation = None):
+	def __init__(self, spacecraft = None, body = None, bodyRadius = None, numrays = 100, sunRadius = 600e3, bodyShape = None, bodyFrame = None, limbDarkening = 'Standard', precomputation = None, kernel = 'Embree'):
 		"""
         Initializes the SunShadow object.
 
@@ -59,6 +59,8 @@ class SunShadow():
             or None).
         precomputation : object, optional
             A `Precompute` object with precomputed SPICE data.
+        kernel : str, default='Embree3'
+            Ray-tracing kernel used by the eclipse queries.
 		"""
 		
 		self.sunRadius = sunRadius
@@ -84,6 +86,7 @@ class SunShadow():
 			self.shape = Planet(name = body, fromFile = bodyShape, bodyFrame = bodyFrame)
 
 		self.sp_data = precomputation
+		self.kernel = kernel
 
 
 	def _store_precomputations(self):
@@ -131,7 +134,7 @@ class SunShadow():
 		rimCoords = coords[rimIds]
 		rimdirs = compute_directions(rimCoords)
 		rim_origins = np.zeros_like(rimdirs)
-		_, index_rim, _, _, _, _ = utils_rt.RTXkernel(shape, rim_origins, rimdirs, kernel = 'Embree4', bounces = 1, errorMsg = False)
+		_, index_rim, _, _, _, _ = utils_rt.RTXkernel(shape, rim_origins, rimdirs, kernel = self.kernel, bounces = 1, errorMsg = False, use_cache = False)
 
 	
 		if index_rim == [] or len(index_rim[0]) == 0 : return 1.0
@@ -147,7 +150,7 @@ class SunShadow():
 		dirs = compute_directions(newCoord)
 		ray_origins = np.zeros_like(dirs)
 
-		_, index_ray, _, _, _, _ = utils_rt.RTXkernel(shape, ray_origins, dirs, kernel = 'Embree4', bounces = 1, errorMsg = False)
+		_, index_ray, _, _, _, _ = utils_rt.RTXkernel(shape, ray_origins, dirs, kernel = self.kernel, bounces = 1, errorMsg = False, use_cache = False)
 
 		if np.shape(index_ray)[0] == 1:
 			index_ray = index_ray[0]
@@ -228,6 +231,9 @@ class SolarPressure():
 		self.shadowObj  = shadowObj
 		self.lookup     = lookup # NOTE: check the type
 		self.sp_data    = precomputation
+
+		# if self.shadowObj is not None and self.rayTracer is not None:
+		# 	self.shadowObj.kernel = self.rayTracer.kernel
   
 		if isinstance(spacecraft.mass, (float,int)): 
 				self.scMass = spacecraft.mass
@@ -472,7 +478,7 @@ class SolarPressure():
 		return contributions
 
 
-	def lookupCompute(self, epochs):
+	def lookupCompute(self, epochs, n_cores = None):
 		"""
 		Compute the solar pressure force using a lookup table.
 
@@ -480,6 +486,8 @@ class SolarPressure():
 		----------
 		epochs : list or array
 		    A list or array of SPICE ephemeris times.
+		n_cores : int, optional
+		    The number of CPU cores to use for shadow computation.
 
 		Returns
 		-------
@@ -492,12 +500,16 @@ class SolarPressure():
 		self._store_precomputations()
   
 		acc = np.zeros((len(epochs),3))
+
+		if self.shadowObj is not None:
+			eclipses = np.asarray(self.shadowObj.compute(epochs, n_cores = n_cores))
+		else:
+			eclipses = np.ones(len(epochs))
   
 		for i, epoch in enumerate(epochs):
 
 			# Get solar flux
-			eclipse = self.shadowObj.compute(epoch)[0]
-			flux    = self.get_flux(epoch) * eclipse 
+			flux = self.get_flux(epoch) * eclipses[i]
 		
 			# Query the look up table
 			if self.sp_data != None:

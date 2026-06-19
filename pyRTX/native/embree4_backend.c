@@ -23,6 +23,8 @@ typedef struct {
     unsigned int ignore_prim_id;
 } PyRTXOcclusionContext;
 
+enum { PYRTX_INTERSECT_PACKET_SIZE = 8 };
+
 static void
 ignore_origin_face_filter(const struct RTCFilterFunctionNArguments *args)
 {
@@ -229,50 +231,77 @@ Embree4Scene_intersect_pairs(Embree4SceneObject *self, PyObject *args)
     const double *dirs = (const double *)dirs_view.buf;
 
     Py_BEGIN_ALLOW_THREADS
-    for (size_t i = 0; i < ray_count; ++i) {
-        const double *o = origins + 3 * i;
-        const double *d = dirs + 3 * i;
-        const double norm = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-
-        hit_buf[i] = -1;
-        point_buf[3 * i + 0] = NAN;
-        point_buf[3 * i + 1] = NAN;
-        point_buf[3 * i + 2] = NAN;
-
-        if (!(norm > 0.0)) {
-            continue;
-        }
-
-        struct RTCRayHit rayhit;
-        rayhit.ray.org_x = (float)o[0];
-        rayhit.ray.org_y = (float)o[1];
-        rayhit.ray.org_z = (float)o[2];
-        rayhit.ray.dir_x = (float)(d[0] / norm);
-        rayhit.ray.dir_y = (float)(d[1] / norm);
-        rayhit.ray.dir_z = (float)(d[2] / norm);
-        rayhit.ray.tnear = (float)ray_tnear_arg;
-        rayhit.ray.tfar = INFINITY;
-        rayhit.ray.time = 0.0f;
-        rayhit.ray.mask = 0xffffffffu;
-        rayhit.ray.id = 0u;
-        rayhit.ray.flags = 0u;
-        rayhit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
-        rayhit.hit.primID = RTC_INVALID_GEOMETRY_ID;
-        rayhit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
-
+    {
         struct RTCIntersectArguments iargs;
         rtcInitIntersectArguments(&iargs);
         iargs.flags = RTC_RAY_QUERY_FLAG_COHERENT;
-        rtcIntersect1(self->scene, &rayhit, &iargs);
 
-        if (rayhit.hit.geomID == RTC_INVALID_GEOMETRY_ID) {
-            continue;
+        for (size_t base = 0; base < ray_count; base += PYRTX_INTERSECT_PACKET_SIZE) {
+            struct RTCRayHit8 rayhit8;
+            int valid[PYRTX_INTERSECT_PACKET_SIZE];
+
+            for (size_t lane = 0; lane < PYRTX_INTERSECT_PACKET_SIZE; ++lane) {
+                const size_t i = base + lane;
+
+                valid[lane] = 0;
+                rayhit8.ray.org_x[lane] = 0.0f;
+                rayhit8.ray.org_y[lane] = 0.0f;
+                rayhit8.ray.org_z[lane] = 0.0f;
+                rayhit8.ray.tnear[lane] = (float)ray_tnear_arg;
+                rayhit8.ray.dir_x[lane] = 0.0f;
+                rayhit8.ray.dir_y[lane] = 0.0f;
+                rayhit8.ray.dir_z[lane] = 0.0f;
+                rayhit8.ray.time[lane] = 0.0f;
+                rayhit8.ray.tfar[lane] = INFINITY;
+                rayhit8.ray.mask[lane] = 0xffffffffu;
+                rayhit8.ray.id[lane] = 0u;
+                rayhit8.ray.flags[lane] = 0u;
+                rayhit8.hit.geomID[lane] = RTC_INVALID_GEOMETRY_ID;
+                rayhit8.hit.primID[lane] = RTC_INVALID_GEOMETRY_ID;
+                rayhit8.hit.instID[0][lane] = RTC_INVALID_GEOMETRY_ID;
+
+                if (i >= ray_count) {
+                    continue;
+                }
+
+                hit_buf[i] = -1;
+                point_buf[3 * i + 0] = NAN;
+                point_buf[3 * i + 1] = NAN;
+                point_buf[3 * i + 2] = NAN;
+
+                const double *o = origins + 3 * i;
+                const double *d = dirs + 3 * i;
+                const double norm = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (!(norm > 0.0)) {
+                    continue;
+                }
+
+                valid[lane] = -1;
+                rayhit8.ray.org_x[lane] = (float)o[0];
+                rayhit8.ray.org_y[lane] = (float)o[1];
+                rayhit8.ray.org_z[lane] = (float)o[2];
+                rayhit8.ray.dir_x[lane] = (float)(d[0] / norm);
+                rayhit8.ray.dir_y[lane] = (float)(d[1] / norm);
+                rayhit8.ray.dir_z[lane] = (float)(d[2] / norm);
+            }
+
+            rtcIntersect8(valid, self->scene, &rayhit8, &iargs);
+
+            for (size_t lane = 0; lane < PYRTX_INTERSECT_PACKET_SIZE; ++lane) {
+                const size_t i = base + lane;
+                if (i >= ray_count || valid[lane] == 0 || rayhit8.hit.geomID[lane] == RTC_INVALID_GEOMETRY_ID) {
+                    continue;
+                }
+
+                hit_buf[i] = (int64_t)rayhit8.hit.primID[lane];
+                point_buf[3 * i + 0] =
+                    (double)rayhit8.ray.org_x[lane] + (double)rayhit8.ray.tfar[lane] * (double)rayhit8.ray.dir_x[lane];
+                point_buf[3 * i + 1] =
+                    (double)rayhit8.ray.org_y[lane] + (double)rayhit8.ray.tfar[lane] * (double)rayhit8.ray.dir_y[lane];
+                point_buf[3 * i + 2] =
+                    (double)rayhit8.ray.org_z[lane] + (double)rayhit8.ray.tfar[lane] * (double)rayhit8.ray.dir_z[lane];
+            }
         }
-
-        hit_buf[i] = (int64_t)rayhit.hit.primID;
-        point_buf[3 * i + 0] = (double)rayhit.ray.org_x + (double)rayhit.ray.tfar * (double)rayhit.ray.dir_x;
-        point_buf[3 * i + 1] = (double)rayhit.ray.org_y + (double)rayhit.ray.tfar * (double)rayhit.ray.dir_y;
-        point_buf[3 * i + 2] = (double)rayhit.ray.org_z + (double)rayhit.ray.tfar * (double)rayhit.ray.dir_z;
     }
     Py_END_ALLOW_THREADS
 

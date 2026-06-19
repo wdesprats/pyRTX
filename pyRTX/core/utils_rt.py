@@ -61,7 +61,7 @@ def _hash_mesh(mesh_obj):
     m.update(F.tobytes())
     return m.hexdigest()
 
-def get_cached_embree_scene(mesh_obj, kernel="Embree4"):
+def get_cached_embree_scene(mesh_obj, kernel="Embree4", use_cache=True):
     """
     Return a cached Embree scene for this mesh/backend, creating if needed.
 
@@ -75,10 +75,18 @@ def get_cached_embree_scene(mesh_obj, kernel="Embree4"):
     object
         The cached or newly created Embree shape model.
     """
+    if not use_cache:
+        if kernel == "Embree4":
+            return Embree4_init_geometry(mesh_obj)
+        if kernel == "Embree3":
+            return Embree3_init_geometry(mesh_obj)
+        raise ValueError(f"Unsupported cached Embree kernel: {kernel}")
+
     mesh_hash = _hash_mesh(mesh_obj)
     cache_key = (kernel, mesh_hash)
     with _EMBREE_CACHE_LOCK:
-        if cache_key not in _EMBREE_CACHE:
+        cache_hit = cache_key in _EMBREE_CACHE
+        if not cache_hit:
             if kernel == "Embree4":
                 _EMBREE_CACHE[cache_key] = Embree4_init_geometry(mesh_obj)
             elif kernel == "Embree3":
@@ -1259,7 +1267,7 @@ trimesh_shape_models = [
 
 
 def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3', diffusion=False, num_diffuse=None,
-              errorMsg=True):
+              errorMsg=True, use_cache=True):
     """
     Main ray tracing kernel wrapper.
     
@@ -1281,6 +1289,8 @@ def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3'
         Number of diffuse samples per intersection.
     errorMsg : bool, default=True
         If True, print warnings when no intersections are found.
+    use_cache : bool, default=True
+        If True, reuse cached Embree scenes keyed by mesh geometry.
     
     Returns
     -------
@@ -1365,7 +1375,7 @@ def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3'
         if not EMBREE4_AVAILABLE:
             raise ImportError("Embree4 kernel requested but pyRTX._embree4_backend is not available")
 
-        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree4')
+        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree4', use_cache=use_cache)
 
         for i in range(bounces):
             ray_origins_container.append(ray_origins)
@@ -1428,7 +1438,7 @@ def RTXkernel(mesh_obj, ray_origins, ray_directions, bounces=1, kernel='Embree3'
 
         # Initialize the geometry
         # shape_model = Embree3_init_geometry(mesh_obj) # NOTE changed for performance optimization
-        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree3')
+        shape_model = get_cached_embree_scene(mesh_obj, kernel='Embree3', use_cache=use_cache)
         
         context = embree.IntersectContext()
 
