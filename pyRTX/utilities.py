@@ -131,13 +131,12 @@ def export_exac(satelliteID, data, tstep, startTime, endTime, outFileName):
 
     Time Format:
 
-    - Stored as YYMMDDHHMMSSμμμμμμ (year-month-day-hour-minute-second-microsecond)
+    - Stored as YYMMDDHHMMSS plus fractional seconds
     - Year uses 2-digit format (YY)
 
     Coordinate System:
 
-    - Accelerations should be in the same reference frame as the GEODYN
-      orbit integration (typically J2000 or ICRF)
+    - Accelerations should be in the spacecraft body-fixed frame
     - Time stamps should be consistent with the time system used in GEODYN (ET)
 
     Units:
@@ -162,15 +161,15 @@ def export_exac(satelliteID, data, tstep, startTime, endTime, outFileName):
     masterhdr = np.array([-6666666.0, 1, 1, 0, 0, 0, 0, 0, 0], dtype=np.float64)
 
     # Satellite specific header
-    sathdr = np.array([-7777777.0, 1, satid, dt, float(date0.strftime('%Y%m%d%H%M%S')[2:]), float(date0.strftime('%f')),
-                       float(date1.strftime('%Y%m%d%H%M%S')[2:]), float(date1.strftime('%f')), 0], dtype=np.float64)
+    sathdr = np.array([-7777777.0, 1, satid, dt, float(date0.strftime('%Y%m%d%H%M%S')[2:]), date0.microsecond / 1e6,
+                       float(date1.strftime('%Y%m%d%H%M%S')[2:]), date1.microsecond / 1e6, 0], dtype=np.float64)
 
     # Data records. The EXAC file is a sequence of Fortran unformatted records:
     # 4-byte byte count, float64 payload, 4-byte byte count.
     dates = pd.Timestamp(date0) + pd.to_timedelta(np.arange(data.shape[0]) * dt, unit='s')
     datarec = np.zeros((data.shape[0], 9), dtype=np.float64)
     datarec[:,0] = dates.strftime('%Y%m%d%H%M%S').str[2:].astype(np.float64)
-    datarec[:,1] = dates.strftime('%f').astype(np.float64)
+    datarec[:,1] = dates.microsecond.to_numpy(dtype=np.float64) / 1e6
     datarec[:,2:5] = data[:,0:3]
 
     def write_record(outfile, record):
