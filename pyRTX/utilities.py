@@ -138,46 +138,60 @@ def export_exac(satelliteID, data, tstep, startTime, endTime, outFileName):
 
     - Accelerations should be in the same reference frame as the GEODYN
       orbit integration (typically J2000 or ICRF)
+    - Time stamps should be consistent with the time system used in GEODYN (ET)
 
     Units:
 
-    - Accelerations: km/s²
+    - Accelerations: m/s²
     - Time step: seconds
 
     This format is used for high-precision orbit determination where external
     non-gravitational forces (solar pressure, atmospheric drag, etc.) need to
     be accurately modeled.
 
-    Requires scipy.io.FortranFile for binary I/O operations.
+    Writes Fortran unformatted records directly for efficient binary I/O.
     """
-
-    from scipy.io import FortranFile
-    import datetime
 
     satid = satelliteID
     date0 = startTime
     date1 = endTime
     dt = tstep
-    deltatime = datetime.timedelta(seconds=dt)
-    outfile = FortranFile(outFileName, 'w')
+    data = np.asarray(data, dtype=np.float64)
 
     # General Header
-    masterhdr = np.array([-6666666.0, 1, 1, 0, 0, 0, 0, 0, 0])
-    outfile.write_record(masterhdr)
+    masterhdr = np.array([-6666666.0, 1, 1, 0, 0, 0, 0, 0, 0], dtype=np.float64)
 
     # Satellite specific header
     sathdr = np.array([-7777777.0, 1, satid, dt, float(date0.strftime('%Y%m%d%H%M%S')[2:]), float(date0.strftime('%f')),
-                       float(date1.strftime('%Y%m%d%H%M%S')[2:]), float(date1.strftime('%f')), 0])
-    outfile.write_record(sathdr)
+                       float(date1.strftime('%Y%m%d%H%M%S')[2:]), float(date1.strftime('%f')), 0], dtype=np.float64)
 
-    # Data records
-    date = date0 - deltatime
-    for d_elem in data:
-        date = date + deltatime
-        datarec = np.array(
-            [float(date.strftime('%Y%m%d%H%M%S')[2:]), float(date.strftime('%f')), d_elem[0], d_elem[1], d_elem[2], 0,
-             0, 0, 0])
-        outfile.write_record(datarec)
+    # Data records. The EXAC file is a sequence of Fortran unformatted records:
+    # 4-byte byte count, float64 payload, 4-byte byte count.
+    dates = pd.Timestamp(date0) + pd.to_timedelta(np.arange(data.shape[0]) * dt, unit='s')
+    datarec = np.zeros((data.shape[0], 9), dtype=np.float64)
+    datarec[:,0] = dates.strftime('%Y%m%d%H%M%S').str[2:].astype(np.float64)
+    datarec[:,1] = dates.strftime('%f').astype(np.float64)
+    datarec[:,2:5] = data[:,0:3]
+
+    def write_record(outfile, record):
+        record = np.asarray(record, dtype=np.float64)
+        marker = np.array([record.nbytes], dtype=np.uint32).tobytes()
+        outfile.write(marker)
+        outfile.write(record.tobytes(order='C'))
+        outfile.write(marker)
+
+    data_records = np.zeros(
+        data.shape[0],
+        dtype=[('leading_marker', np.uint32), ('payload', np.float64, 9), ('trailing_marker', np.uint32)]
+    )
+    data_records['leading_marker'] = datarec.shape[1] * datarec.dtype.itemsize
+    data_records['payload'] = datarec
+    data_records['trailing_marker'] = datarec.shape[1] * datarec.dtype.itemsize
+
+    with open(outFileName, 'wb') as outfile:
+        write_record(outfile, masterhdr)
+        write_record(outfile, sathdr)
+        outfile.write(data_records.tobytes())
     
     
 
@@ -196,6 +210,7 @@ def to_datetime(epoch):
         The corresponding datetime object.
     """
     t = sp.et2utc(epoch, 'C', 6)
+    # t = epoch
     dt = datetime.strptime(t, "%Y %b %d %H:%M:%S.%f")
     return dt
     
