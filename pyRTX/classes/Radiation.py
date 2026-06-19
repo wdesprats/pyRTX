@@ -14,6 +14,18 @@ from pyRTX.core.analysis_utils import compute_body_positions
 Main class for Albedo computations.
 """
 
+def _cartesian_to_ra_dec(vectors):
+	"""
+    Vectorized equivalent of spiceypy.recrad for right ascension and declination.
+	"""
+
+	vectors = np.asarray(vectors)
+	radii = np.linalg.norm(vectors, axis = 1)
+	ra = np.mod(np.arctan2(vectors[:,1], vectors[:,0]), 2*np.pi)
+	dec = np.arcsin(np.clip(vectors[:,2] / radii, -1.0, 1.0))
+	return np.column_stack((ra, dec))
+
+
 class Albedo():
 	"""
     A class for computing the albedo acceleration on a spacecraft.
@@ -82,6 +94,25 @@ class Albedo():
             fluxes, the directions of the rays, and the albedo values.
 		"""
 
+		alb_accel, normFluxes, dirs, albedoVals = self._compute_epoch(epoch)
+
+		return alb_accel, normFluxes, dirs, albedoVals
+
+
+	@parallel
+	def run_accel_only(self, epoch):
+		"""
+        Computes only the albedo acceleration at a single epoch.
+		"""
+
+		return self._compute_epoch(epoch, return_aux = False)
+
+
+	def _compute_epoch(self, epoch, return_aux = True):
+		"""
+        Computes albedo acceleration, optionally skipping diagnostic outputs.
+		"""
+
 		normFluxes, scRelative, albedoIdxs, albedoVals = self._core_compute(epoch)
 
 		if self.sp_data != None:
@@ -93,10 +124,7 @@ class Albedo():
 			sundir = sp.spkezr( 'Sun', epoch, self.Planet.bodyFrame, 'CN', self.Planet.name)[0][0:3]
 
 		dirs_to_sc = np.dot(scRelative, rotMat.T)
-		dirs = np.zeros((len(normFluxes), 2))
-
-		for i, ddir in enumerate(dirs_to_sc):
-			[_, dirs[i,0], dirs[i, 1]] = sp.recrad(ddir)
+		dirs = _cartesian_to_ra_dec(dirs_to_sc)
 
 		# Compute normalized fluxes, directions and albedo values
 		lll         = self.lookup.query(epoch, dirs[:,0]*180/np.pi, dirs[:,1]*180/np.pi)
@@ -110,10 +138,13 @@ class Albedo():
 		mass = self.scMass(epoch) if not isinstance(self.scMass, (float,int)) else self.scMass
 		alb_accel = np.sum(alb_values * sunflux/mass * norm_fluxes * lll, axis = 0)
 
+		if not return_aux:
+			return alb_accel
+
 		return alb_accel, normFluxes, dirs, albedoVals
 
 
-	def compute(self, epochs, n_cores = None):
+	def compute(self, epochs, n_cores = None, return_aux = True):
 		"""
         Computes the albedo acceleration for a series of epochs.
 
@@ -135,6 +166,13 @@ class Albedo():
 		self._store_precomputations()
 
 		alb_accel   = np.zeros((len(epochs), 3))
+
+		if not return_aux:
+			results = self.run_accel_only(epochs, n_cores = n_cores)
+			for r, result in enumerate(results):
+				alb_accel[r,:] = result
+			return alb_accel
+
 		norm_fluxes = [0.] * len(epochs)
 		dirs        = [0.] * len(epochs)
 		albedoVals  = [0.] * len(epochs)
@@ -271,6 +309,25 @@ class Emissivity():
             emissivities.
 		"""
 
+		ir_accel, normFluxes, dirs, faceEmi = self._compute_epoch(epoch)
+
+		return ir_accel, normFluxes, dirs, faceEmi
+
+
+	@parallel
+	def run_accel_only(self, epoch):
+		"""
+        Computes only the thermal infrared acceleration at a single epoch.
+		"""
+
+		return self._compute_epoch(epoch, return_aux = False)
+
+
+	def _compute_epoch(self, epoch, return_aux = True):
+		"""
+        Computes thermal infrared acceleration, optionally skipping diagnostic outputs.
+		"""
+
 		normFluxes, scRelative, emiIdxs, faceEmi = self._core_compute(epoch)
 
 		if self.sp_data != None:
@@ -280,11 +337,7 @@ class Emissivity():
 			rotMat = self.Planet.rot_toSCframe(epoch, scFrame = self.scFrame)
 
 		dirs_to_sc = np.dot(scRelative, rotMat.T)
-
-		dirs = np.zeros((len(normFluxes), 2))
-
-		for i, ddir in enumerate(dirs_to_sc):
-			[_, dirs[i,0], dirs[i, 1]] = sp.recrad(ddir)
+		dirs = _cartesian_to_ra_dec(dirs_to_sc)
 
 		lll         = self.lookup.query(epoch, dirs[:,0]*180/np.pi, dirs[:,1]*180/np.pi)
 		norm_fluxes = np.expand_dims(normFluxes, axis = 1)
@@ -294,10 +347,13 @@ class Emissivity():
 		mass = self.scMass(epoch) if not isinstance(self.scMass, (float,int)) else self.scMass
 		ir_accel = np.sum(emi_values * 1/mass * norm_fluxes * lll, axis = 0)
 
+		if not return_aux:
+			return ir_accel
+
 		return ir_accel, normFluxes, dirs, faceEmi
 
 
-	def compute(self, epochs, n_cores = None):
+	def compute(self, epochs, n_cores = None, return_aux = True):
 		"""
         Computes the emissivity acceleration for a series of epochs.
 
@@ -318,6 +374,13 @@ class Emissivity():
 		self._store_precomputations()
 
 		ir_accel    = np.zeros((len(epochs), 3))
+
+		if not return_aux:
+			results = self.run_accel_only(epochs, n_cores = n_cores)
+			for r, result in enumerate(results):
+				ir_accel[r,:] = result
+			return ir_accel
+
 		norm_fluxes = [0.] * len(epochs)
 		dirs        = [0.] * len(epochs)
 		faceEmi     = [0.] * len(epochs)
