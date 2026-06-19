@@ -1,7 +1,7 @@
 import numpy as np
 import xarray
 import spiceypy as sp
-from pyRTX.core.utils_rt import get_surface_normals_and_face_areas, block_dot
+from pyRTX.core.utils_rt import block_dot
 from timeit import default_timer as dT
 from scipy import interpolate
 from pyRTX.core.parallel_utils import parallel
@@ -205,7 +205,7 @@ class Albedo():
 		"""
 		" Get the rays to be used in the computation "
 
-		V, F, N, C = self.Planet.VFNC(epoch)
+		_, _, N, C = self.Planet.VFNC(epoch)
 
 		albedoIdxs, albedoVals = self.Planet.albedoFaces(epoch, self.scname)
 
@@ -230,8 +230,7 @@ class Albedo():
 		scRelativeMag = np.sum(np.array(scRelative)**2, axis = 1)
 
 		# Compute the geometric contribution to the flux
-		_, dA = get_surface_normals_and_face_areas(V, F)
-		dA = dA[albedoIdxs]
+		dA = self.Planet.face_areas[albedoIdxs]
 
 		norm_fluxes = cos_alpha * cos_theta * dA / np.pi / scRelativeMag
 
@@ -413,7 +412,7 @@ class Emissivity():
 		"""
 		" Get the rays to be used in the computation "
 
-		V, F, N, C = self.Planet.VFNC(epoch)
+		_, _, N, C = self.Planet.VFNC(epoch)
 
 		emiIdxs, faceTemps, faceEmi = self.Planet.emissivityFaces(epoch, self.scname)
 
@@ -437,8 +436,7 @@ class Emissivity():
 		scRelativeMag = np.sum(np.array(scRelative)**2, axis=1)
 
 		# Compute the geometric contribution to the flux
-		_, dA = get_surface_normals_and_face_areas(V, F)
-		dA = dA[emiIdxs]
+		dA = self.Planet.face_areas[emiIdxs]
 
 		norm_fluxes =  sb * faceTemps**4 * cos_theta * dA / np.pi / scRelativeMag
 

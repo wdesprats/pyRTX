@@ -10,7 +10,7 @@ from mpl_toolkits.basemap import Basemap
 from scipy import interpolate
 from copy import deepcopy
 
-from pyRTX.core.utils_rt import get_centroids, block_normalize
+from pyRTX.core.utils_rt import get_centroids, get_surface_normals_and_face_areas, block_normalize
 from pyRTX.core.analysis_utils import computeRADEC
 from pyRTX import constants
 from pyRTX.core.analysis_utils import TiffInterpolator
@@ -665,12 +665,24 @@ class Planet():
 
 		self.base_shape.apply_transform(tmt.scale_matrix(conversion_factor, [0,0,0]))
 		self.numFaces = len(self.base_shape.faces)
+		self._vertices = np.array(self.base_shape.vertices, copy = True)
+		self._faces = np.array(self.base_shape.faces, copy = True)
+		self._face_normals = np.array(self.base_shape.face_normals, copy = True)
+		self._centroids = get_centroids(self._vertices, self._faces)
+		_, self._face_areas = get_surface_normals_and_face_areas(self._vertices, self._faces)
 		self._nightside_temp_temperature = -1
 		self._dayside_temperature = -1
 		self._gridded_temperature = -1
 		self._albedo = 0
   
 		self.sp_data = None
+
+
+	@property
+	def face_areas(self):
+		"""Return the cached body-mesh face areas."""
+
+		return self._face_areas
 
 
 	def mesh(self, translate = None, rotate = None, epoch = None, targetFrame = None):
@@ -762,23 +774,15 @@ class Planet():
 		if self.name == '':
 			raise Error('You must provide a name for the planet')
 
-		#mesh = self.mesh(epoch = epoch) # The following line should be perfectly equivalent
-		mesh = self.base_shape
-
 		if self.sp_data != None:
 			sc_pos = self.sp_data.getPosition(epoch, self.name, spacecraft_name, self.bodyFrame, 'CN')
 		else:
 			sc_pos = sp.spkezr(spacecraft_name, epoch, self.bodyFrame, 'CN', self.name)[0][0:3]
-	
-		V = mesh.vertices
-		F = mesh.faces
-		N = mesh.face_normals
-		centers = get_centroids(V,F)
 
-		sc_pos = -centers + sc_pos
+		sc_pos = -self._centroids + sc_pos
 		sc_pos = block_normalize(sc_pos)
 
-		angles = np.sum(np.multiply(N, sc_pos), axis = 1)
+		angles = np.sum(np.multiply(self._face_normals, sc_pos), axis = 1)
 		idxs = np.where(angles > 0)
 
 		return  idxs[0]
@@ -972,13 +976,12 @@ class Planet():
             A tuple containing the vertices, faces, normals, and centroids.
 		"""
   
-		if sunFixedFrame:
-			rotated_mesh = self.mesh(epoch = epoch, rotate = self.bodyFrame, targetFrame = self.sunFixedFrame, translate = None)
-		else:
-			rotated_mesh = self.mesh(epoch = epoch)
-			
+		if not sunFixedFrame:
+			return self._vertices, self._faces, self._face_normals, self._centroids
+
+		rotated_mesh = self.mesh(epoch = epoch, rotate = self.bodyFrame, targetFrame = self.sunFixedFrame, translate = None)
 		V = rotated_mesh.vertices
-		F = rotated_mesh.faces 
+		F = rotated_mesh.faces
 		N = rotated_mesh.face_normals
 		C = get_centroids(V,F)
 
