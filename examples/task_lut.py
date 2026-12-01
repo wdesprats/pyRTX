@@ -4,7 +4,7 @@
 
 ### --------------------------------------------------------------------------- ###
 
-import sys, logging
+import sys, logging, os
 from pathlib import Path
 
 import spiceypy as sp
@@ -103,8 +103,12 @@ for n, tup in enumerate(zip(IDX,SEQ)):
 
 	OUTPUT[n] = value
 
-# Save output
-np.save(OUT_DIR / f'output{ID}.npy', OUTPUT)
+# Save atomically.  A preempted/timed-out job must not leave a partial .npy
+# file that a resume run could mistake for a completed chunk.
+output_path = OUT_DIR / f'output{ID}.npy'
+temporary_path = OUT_DIR / f'.output{ID}.{os.getpid()}.npy'
+np.save(temporary_path, OUTPUT)
+os.replace(temporary_path, output_path)
 
 log.disabled = False
 
