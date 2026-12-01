@@ -2,6 +2,8 @@
 import numpy as np
 from scipy import interpolate
 import spiceypy as sp
+from spiceypy.utils.exceptions import SpiceSPKINSUFFDATA, SpiceyError
+from spiceypy.utils.support_types import SPICEDOUBLE_CELL
 from PIL import Image
 from pyRTX.core.utils_rt import block_normalize
 from numba import jit
@@ -10,6 +12,9 @@ from numpy import ceil
 """
 A set of utilities mainly focused on result analysis and data manipulation
 """
+
+
+SPK_COVERAGE_CELL_SIZE = 200_000
 
 
 
@@ -971,6 +976,36 @@ def get_sun_exposed_area(sc, rtx, epoch):
  
 	return Area
 
+def spk_coverage_diagnostic(target, obs, epochs):
+	"""Summarize relevant coverage in the currently loaded SPKs."""
+	requested = (float(np.min(epochs)), float(np.max(epochs)))
+	lines = [
+		"SPK coverage diagnostic:",
+		f"  requested: {sp.etcal(requested[0])} to {sp.etcal(requested[1])}",
+	]
+	try:
+		object_ids = {sp.bods2c(str(body)) for body in (target, obs)}
+		for index in range(sp.ktotal("SPK")):
+			spk_file = sp.kdata(index, "SPK")[0]
+			for object_id in object_ids.intersection(sp.spkobj(spk_file)):
+				coverage = SPICEDOUBLE_CELL(SPK_COVERAGE_CELL_SIZE)
+				sp.spkcov(spk_file, object_id, coverage)
+				windows = [sp.wnfetd(coverage, i) for i in range(sp.wncard(coverage))]
+				nearest = min(
+					windows,
+					key=lambda window: max(
+						window[0] - requested[0], requested[1] - window[1], 0.0
+					),
+				)
+				lines.append(
+					f"  {spk_file}, object {object_id}: "
+					f"{sp.etcal(nearest[0])} to {sp.etcal(nearest[1])}"
+				)
+	except (SpiceyError, ValueError) as coverage_error:
+		lines.append(f"  unavailable: {coverage_error}")
+	return "\n".join(lines)
+
+
 def compute_body_positions(target, epochs, frame, obs, abcorr = 'LT + S'):
 	"""
     Computes the relative positions of a target body with respect to an
@@ -994,9 +1029,17 @@ def compute_body_positions(target, epochs, frame, obs, abcorr = 'LT + S'):
     list
         A list of position vectors.
 	"""
-	state = sp.spkezr(target, np.array(epochs), frame, abcorr, obs)
+	try:
+		pos, _ = sp.spkpos(target, np.array(epochs), frame, abcorr, obs)
+	except SpiceSPKINSUFFDATA as spice_error:
+		diagnostic = spk_coverage_diagnostic(target, obs, epochs)
+		raise RuntimeError(
+			"SPICE ephemeris coverage error while computing positions for "
+			f"target {target!r} relative to observer {obs!r}.\n{diagnostic}"
+		) from spice_error
 
-	return [state[0][i][0:3] for i in range(len(epochs))]
+	return pos
+
 
 def compute_body_states(target, epochs, frame, obs, abcorr = 'LT + S'):
 	"""
